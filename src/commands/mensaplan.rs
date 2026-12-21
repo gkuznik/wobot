@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{LazyLock, OnceLock};
-use std::time::Duration;
+use std::sync::{LazyLock, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use image::{DynamicImage, GenericImage};
 use itertools::Itertools;
@@ -10,7 +10,7 @@ use poise::serenity_prelude::json::json;
 use poise::serenity_prelude::{GuildId, UserId};
 use reqwest::{RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::commands::utils::send_image;
 use crate::commands::utils::{get_avatar_url, load_avatar};
@@ -29,8 +29,8 @@ const MIN_X: char = 'A';
 const MAX_X: char = 'J';
 const MIN_Y: u8 = 1;
 const MAX_Y: u8 = 10;
-const X_SCALE: f32 = (MAX_X as u8 - MIN_X as u8) as f32;
-const Y_SCALE: f32 = (MAX_Y - MIN_Y) as f32;
+const X_SCALE: f32 = (MAX_X as u8 - MIN_X as u8 + 1) as f32;
+const Y_SCALE: f32 = (MAX_Y - MIN_Y + 1) as f32;
 const X_OFFSET: u32 = 40;
 const Y_OFFSET: u32 = 12;
 const SCALING: u32 = 53;
@@ -61,11 +61,22 @@ struct MPPosition {
     y: f32,
 }
 
+type LocalPosition = (u8, u8, Instant);
+
 static API_USER_CACHE: LazyLock<Cache<UserId, MPUser>> = LazyLock::new(|| Cache::new(100));
 static API_GROUP_CACHE: LazyLock<Cache<GuildId, MPGroup>> = LazyLock::new(|| Cache::new(10));
+static LOCAL_POSITIONS: LazyLock<RwLock<HashMap<UserId, LocalPosition>>> =
+    LazyLock::new(Default::default);
+
+fn has_api_token(ctx: Context<'_>) -> bool {
+    !ctx.data().mensaplan_token.is_empty()
+}
 
 async fn send_with_auth(ctx: Context<'_>, rb: RequestBuilder) -> Result<Response, reqwest::Error> {
-    rb.bearer_auth(&ctx.data().mensaplan_token).send().await
+    rb.bearer_auth(&ctx.data().mensaplan_token)
+        .send()
+        .await?
+        .error_for_status()
 }
 
 #[poise::command(slash_command, prefix_command, subcommands("add", "delete", "show"))]
@@ -91,6 +102,30 @@ pub(crate) async fn add(
         None => DEFAULT_DISAPPEAR_TIME,
     };
 
+    let x = letter as u8 - MIN_X as u8;
+    let y = number - MIN_Y;
+
+    LOCAL_POSITIONS
+        .write()
+        .unwrap()
+        .insert(ctx.author().id, (x, y, Instant::now() + duration));
+
+    if has_api_token(ctx)
+        && let Err(e) = api_add_position(ctx, x, y, duration, public.unwrap_or(false)).await
+    {
+        warn!("Failed to add position to mensaplan API: {e:?}");
+    }
+
+    show_plan(ctx).await
+}
+
+async fn api_add_position(
+    ctx: Context<'_>,
+    x: u8,
+    y: u8,
+    duration: Duration,
+    public: bool,
+) -> anyhow::Result<()> {
     // get or create user
     let user = if let Some(user) = API_USER_CACHE.get(&ctx.author().id) {
         user
@@ -126,13 +161,17 @@ pub(crate) async fn add(
             let new_group = MPGroup {
                 id: 0,
                 name: guild_id.name(ctx).unwrap_or(format!("Server {guild_id}")),
-                avatar: guild_id.to_partial_guild(ctx).await?.icon_url().unwrap(),
+                avatar: guild_id
+                    .to_partial_guild(ctx)
+                    .await?
+                    .icon_url()
+                    .unwrap_or_default(),
                 server_id: guild_id.get(),
             };
             let group = send_with_auth(
                 ctx,
                 HTTP_CLIENT
-                    .post(format!("{}/groups", MENSA_PLAN_API,))
+                    .post(format!("{}/groups", MENSA_PLAN_API))
                     .json(&json!({"group": new_group})),
             )
             .await?
@@ -155,35 +194,43 @@ pub(crate) async fn add(
     }
 
     // set user position
+    let (x, y) = grid_to_percent(x, y);
     send_with_auth(
         ctx,
         HTTP_CLIENT
             .post(format!("{}/positions", MENSA_PLAN_API))
             .json(&json!({"position": {
-                "x": (letter as u8 - MIN_X as u8) as f32 * 100. / X_SCALE,
-                "y": (number - MIN_Y) as f32 * 100. / Y_SCALE,
+                "x": x,
+                "y": y,
                 "owner_id": user.id,
-                "public": public.unwrap_or(false),
+                "public": public,
                 "expires_in": duration.as_secs() / 60
             }})),
     )
     .await?;
 
-    show_plan(ctx).await
+    Ok(())
 }
 
 #[poise::command(slash_command, prefix_command)]
 pub(crate) async fn delete(ctx: Context<'_>) -> anyhow::Result<()> {
     ctx.defer().await?;
-    send_with_auth(
-        ctx,
-        HTTP_CLIENT.delete(format!(
-            "{}/positions/user/oauth2|discord|{}",
-            MENSA_PLAN_API,
-            ctx.author().id
-        )),
-    )
-    .await?;
+
+    LOCAL_POSITIONS.write().unwrap().remove(&ctx.author().id);
+
+    if has_api_token(ctx)
+        && let Err(e) = send_with_auth(
+            ctx,
+            HTTP_CLIENT.delete(format!(
+                "{}/positions/user/oauth2|discord|{}",
+                MENSA_PLAN_API,
+                ctx.author().id
+            )),
+        )
+        .await
+    {
+        warn!("Failed to delete position from mensaplan API: {e:?}");
+    }
 
     ctx.reply("Position deleted").await?;
     Ok(())
@@ -225,19 +272,16 @@ fn stitch_images(imgs: &[DynamicImage], width: u32, height: u32) -> DynamicImage
     canvas
 }
 
-async fn show_plan(ctx: Context<'_>) -> anyhow::Result<()> {
-    MENSA_PLAN_IMAGE.get_or_init(|| {
-        info!("Loading mensa plan image");
-        image::open(MENSA_PLAN_PATH).expect("Failed to load mensa plan image")
-    });
-    let mut image = MENSA_PLAN_IMAGE.get().unwrap().clone();
-
+async fn api_get_grouped_avatars(
+    ctx: Context<'_>,
+    guild_id: GuildId,
+) -> anyhow::Result<HashMap<(u8, u8), Vec<DynamicImage>>> {
     let positions = send_with_auth(
         ctx,
         HTTP_CLIENT.get(format!(
             "{}/positions/server/{}",
             MENSA_PLAN_API,
-            ctx.guild_id().unwrap().get()
+            guild_id.get()
         )),
     )
     .await?
@@ -254,15 +298,71 @@ async fn show_plan(ctx: Context<'_>) -> anyhow::Result<()> {
     .enumerate()
     .map(|(i, img)| (positions[i].id, img))
     .collect::<HashMap<u32, DynamicImage>>();
+
     // group the positions from 0..100 range into x * y tiles
     let grouped_avatars = positions
         .into_iter()
         .map(|pos| {
-            let x = pos.x * X_SCALE / 100.0;
-            let y = pos.y * Y_SCALE / 100.0;
-            ((x as u8, y as u8), avatars.remove(&pos.id).unwrap())
+            (
+                percent_to_grid(pos.x, pos.y),
+                avatars.remove(&pos.id).unwrap(),
+            )
         })
         .into_group_map();
+
+    Ok(grouped_avatars)
+}
+
+async fn local_get_grouped_avatars(
+    ctx: Context<'_>,
+) -> anyhow::Result<HashMap<(u8, u8), Vec<DynamicImage>>> {
+    let now = Instant::now();
+    let entries: Vec<(UserId, (u8, u8))> = {
+        let mut positions = LOCAL_POSITIONS.write().unwrap();
+        positions.retain(|_, (_, _, expires)| now < *expires);
+        positions
+            .iter()
+            .map(|(&id, &(x, y, _))| (id, (x, y)))
+            .collect()
+    };
+
+    let avatars = try_join_all(entries.iter().map(|&(id, _)| async move {
+        let user = id.to_user(ctx).await?;
+        load_avatar(get_avatar_url(&ctx, &user).await?).await
+    }))
+    .await?;
+
+    let grouped_avatars = entries
+        .into_iter()
+        .zip(avatars)
+        .map(|((_, tile), img)| (tile, img))
+        .into_group_map();
+
+    Ok(grouped_avatars)
+}
+
+async fn show_plan(ctx: Context<'_>) -> anyhow::Result<()> {
+    MENSA_PLAN_IMAGE.get_or_init(|| {
+        info!("Loading mensa plan image");
+        image::open(MENSA_PLAN_PATH).expect("Failed to load mensa plan image")
+    });
+    let mut image = MENSA_PLAN_IMAGE.get().unwrap().clone();
+
+    let grouped_avatars = if has_api_token(ctx)
+        && let Some(guild_id) = ctx.guild_id()
+    {
+        match api_get_grouped_avatars(ctx, guild_id).await {
+            Ok(avatars) => avatars,
+            Err(e) => {
+                warn!(
+                    "Failed to fetch positions from mensaplan API, falling back to local state: {e:?}"
+                );
+                local_get_grouped_avatars(ctx).await?
+            }
+        }
+    } else {
+        local_get_grouped_avatars(ctx).await?
+    };
 
     for (tile, imgs) in grouped_avatars {
         let stitch = stitch_images(&imgs, SCALING, SCALING);
@@ -307,9 +407,57 @@ fn parse_cruisine_letters(position: &str) -> anyhow::Result<(char, u8)> {
     }
 }
 
+fn grid_to_percent(xg: u8, yg: u8) -> (f32, f32) {
+    let x = (xg as f32 + 0.5) * 100. / X_SCALE;
+    let y = (yg as f32 + 0.5) * 100. / Y_SCALE;
+    (x, y)
+}
+
+fn percent_to_grid(xp: f32, yp: f32) -> (u8, u8) {
+    let x = (xp * X_SCALE / 100.).floor().clamp(0., X_SCALE - 1.) as u8;
+    let y = (yp * Y_SCALE / 100.).floor().clamp(0., Y_SCALE - 1.) as u8;
+    (x, y)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_cruisine_letters;
+    use super::{grid_to_percent, parse_cruisine_letters, percent_to_grid};
+
+    #[test]
+    fn test_grid_percent_conversion() {
+        let cases = [
+            ((0, 0), (5.0, 5.0)),
+            ((9, 9), (95.0, 95.0)),
+            ((0, 9), (5.0, 95.0)),
+            ((9, 0), (95.0, 5.0)),
+            ((4, 7), (45.0, 75.0)),
+        ];
+
+        for ((gx, gy), (px, py)) in cases {
+            assert_eq!(grid_to_percent(gx, gy), (px, py));
+            assert_eq!(percent_to_grid(px, py), (gx, gy));
+        }
+
+        // Every cell in the 10x10 grid should round-trip cleanly
+        for gx in 0..10 {
+            for gy in 0..10 {
+                let (px, py) = grid_to_percent(gx, gy);
+                assert_eq!(percent_to_grid(px, py), (gx, gy));
+            }
+        }
+    }
+
+    #[test]
+    fn test_percent_to_grid_boundaries() {
+        assert_eq!(percent_to_grid(0.0, 0.0), (0, 0));
+        assert_eq!(percent_to_grid(9.99, 9.99), (0, 0));
+        assert_eq!(percent_to_grid(10.0, 10.0), (1, 1));
+        assert_eq!(percent_to_grid(89.99, 90.0), (8, 9));
+        assert_eq!(percent_to_grid(99.99, 99.99), (9, 9));
+        assert_eq!(percent_to_grid(100.0, 100.0), (9, 9));
+        // Out-of-range values clamp safely within the grid
+        assert_eq!(percent_to_grid(-5.0, 105.0), (0, 9));
+    }
 
     #[test]
     fn test_parse_cruisine_letters() {
