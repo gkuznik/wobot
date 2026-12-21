@@ -2,25 +2,24 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use image::codecs::png::PngEncoder;
+use image::imageops::FilterType;
 use image::{DynamicImage, GenericImage};
 use itertools::Itertools;
 use mini_moka::sync::Cache;
 use poise::futures_util::future::try_join_all;
 use poise::serenity_prelude::json::json;
-use poise::serenity_prelude::{GuildId, UserId};
-use reqwest::{RequestBuilder, Response};
+use poise::serenity_prelude::{CreateAttachment, GuildId, UserId};
+use poise::{ChoiceParameter, CreateReply};
+use reqwest::{Method, Response};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::commands::utils::send_image;
 use crate::commands::utils::{get_avatar_url, load_avatar};
 use crate::constants::{HTTP_CLIENT, ONE_DAY, ONE_HOUR};
 use crate::{Context, UserError};
 
 const MENSA_PLAN_API: &str = "https://mensa.gabriels.cloud/api";
-
-const MENSA_PLAN_PATH: &str = "assets/mensa_plan.png";
-static MENSA_PLAN_IMAGE: OnceLock<DynamicImage> = OnceLock::new();
 
 const DEFAULT_DISAPPEAR_TIME: Duration = ONE_HOUR;
 const MAX_DISAPPEAR_TIME: Duration = ONE_DAY;
@@ -31,49 +30,113 @@ const MIN_Y: u8 = 1;
 const MAX_Y: u8 = 10;
 const X_SCALE: f32 = (MAX_X as u8 - MIN_X as u8 + 1) as f32;
 const Y_SCALE: f32 = (MAX_Y - MIN_Y + 1) as f32;
-const X_OFFSET: u32 = 40;
-const Y_OFFSET: u32 = 12;
-const SCALING: u32 = 53;
+const X_OFFSET: u32 = 80;
+const Y_OFFSET: u32 = 24;
+const SCALING: u32 = 106;
 
-#[derive(Serialize, Deserialize, Clone)]
-struct MPUser {
-    id: u32,
-    auth_id: String,
-    name: String,
-    avatar: String,
-    default_public: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, poise::ChoiceParameter)]
+pub(crate) enum Canteen {
+    #[default]
+    #[name = "Mensa Garching (OG)"]
+    #[name = "OG"]
+    #[name = "mensa-garching"]
+    MensaGarching,
+    #[name = "StuBistro Garching (EG)"]
+    #[name = "EG"]
+    #[name = "stucafe-garching"]
+    StuBistroGarching,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct MPGroup {
-    id: u32,
-    name: String,
-    avatar: String,
-    server_id: u64,
+impl Canteen {
+    const ALL: [Self; 2] = [Self::MensaGarching, Self::StuBistroGarching];
+
+    fn api_id(self) -> &'static str {
+        match self {
+            Self::MensaGarching => "mensa-garching",
+            Self::StuBistroGarching => "stucafe-garching",
+        }
+    }
+
+    fn from_api_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.api_id() == id)
+    }
+
+    fn filename(self) -> String {
+        format!("/{}.png", self.api_id())
+    }
+
+    fn base_image(self) -> &'static DynamicImage {
+        static BASE_IMAGES: [OnceLock<DynamicImage>; 2] = [const { OnceLock::new() }; 2];
+        BASE_IMAGES[self as usize].get_or_init(|| {
+            let path = format!("assets/mensaplan/{}", self.filename());
+            info!("Loading mensa plan image from {path}");
+            image::open(&path).unwrap_or_else(|e| panic!("Failed to load {path}: {e}"))
+        })
+    }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Deserialize)]
+struct ApiId {
+    id: u32,
+}
+
+#[derive(Deserialize)]
 struct MPPosition {
     id: u32,
-    name: String,
     avatar: String,
     x: f32,
     y: f32,
+    canteen: Option<String>,
 }
 
-type LocalPosition = (u8, u8, Instant);
+impl MPPosition {
+    fn canteen(&self) -> Option<Canteen> {
+        self.canteen
+            .as_deref()
+            .map_or(Some(Canteen::default()), Canteen::from_api_id)
+    }
+}
 
-static API_USER_CACHE: LazyLock<Cache<UserId, MPUser>> = LazyLock::new(|| Cache::new(100));
-static API_GROUP_CACHE: LazyLock<Cache<GuildId, MPGroup>> = LazyLock::new(|| Cache::new(10));
+struct LocalPosition {
+    x: u8,
+    y: u8,
+    canteen: Canteen,
+    expires: Instant,
+}
+
+type GroupedAvatars = HashMap<(Canteen, (u8, u8)), Vec<DynamicImage>>;
+
+static API_USER_CACHE: LazyLock<Cache<UserId, u32>> = LazyLock::new(|| Cache::new(100));
+static API_GROUP_CACHE: LazyLock<Cache<GuildId, u32>> = LazyLock::new(|| Cache::new(10));
 static LOCAL_POSITIONS: LazyLock<RwLock<HashMap<UserId, LocalPosition>>> =
     LazyLock::new(Default::default);
+
+fn auth_id(user_id: UserId) -> String {
+    format!("oauth2|discord|{user_id}")
+}
 
 fn has_api_token(ctx: Context<'_>) -> bool {
     !ctx.data().mensaplan_token.is_empty()
 }
 
-async fn send_with_auth(ctx: Context<'_>, rb: RequestBuilder) -> Result<Response, reqwest::Error> {
-    rb.bearer_auth(&ctx.data().mensaplan_token)
+async fn api_send(ctx: Context<'_>, method: Method, path: &str) -> reqwest::Result<Response> {
+    HTTP_CLIENT
+        .request(method, format!("{MENSA_PLAN_API}{path}"))
+        .bearer_auth(&ctx.data().mensaplan_token)
+        .send()
+        .await?
+        .error_for_status()
+}
+
+async fn api_post(
+    ctx: Context<'_>,
+    path: &str,
+    body: &impl Serialize,
+) -> reqwest::Result<Response> {
+    HTTP_CLIENT
+        .post(format!("{MENSA_PLAN_API}{path}"))
+        .bearer_auth(&ctx.data().mensaplan_token)
+        .json(body)
         .send()
         .await?
         .error_for_status()
@@ -89,6 +152,7 @@ pub(crate) async fn mp(_: Context<'_>) -> anyhow::Result<()> {
 pub(crate) async fn add(
     ctx: Context<'_>,
     #[description = "a Letter and a Number"] position: String,
+    #[description = "Canteen / floor, default Mensa Garching (OG)"] canteen: Option<Canteen>,
     #[description = "Time until your position disappears, default 1 hour, max one day"]
     expires: Option<String>,
     #[description = "Visible to all users, not only this server, default false. Always on in DMs!"]
@@ -96,7 +160,8 @@ pub(crate) async fn add(
 ) -> anyhow::Result<()> {
     ctx.defer().await?;
 
-    let (letter, number) = parse_cruisine_letters(&position)?;
+    let (letter, number) = parse_position(&position)?;
+    let canteen = canteen.unwrap_or_default();
     let duration = match expires {
         Some(x) => parse_duration::parse(&x)?.min(MAX_DISAPPEAR_TIME),
         None => DEFAULT_DISAPPEAR_TIME,
@@ -105,107 +170,98 @@ pub(crate) async fn add(
     let x = letter as u8 - MIN_X as u8;
     let y = number - MIN_Y;
 
-    LOCAL_POSITIONS
-        .write()
-        .unwrap()
-        .insert(ctx.author().id, (x, y, Instant::now() + duration));
+    LOCAL_POSITIONS.write().unwrap().insert(
+        ctx.author().id,
+        LocalPosition {
+            x,
+            y,
+            canteen,
+            expires: Instant::now() + duration,
+        },
+    );
 
     if has_api_token(ctx)
-        && let Err(e) = api_add_position(ctx, x, y, duration, public.unwrap_or(false)).await
+        && let Err(e) =
+            api_add_position(ctx, x, y, canteen, duration, public.unwrap_or(false)).await
     {
         warn!("Failed to add position to mensaplan API: {e:?}");
     }
 
-    show_plan(ctx).await
+    show_plan(ctx, Some(canteen)).await
 }
 
 async fn api_add_position(
     ctx: Context<'_>,
     x: u8,
     y: u8,
+    canteen: Canteen,
     duration: Duration,
     public: bool,
 ) -> anyhow::Result<()> {
-    // get or create user
-    let user = if let Some(user) = API_USER_CACHE.get(&ctx.author().id) {
-        user
-    } else {
-        let new_user = MPUser {
-            id: 0,
-            auth_id: format!("oauth2|discord|{}", ctx.author().id),
-            name: ctx.author().name.to_string(),
-            avatar: get_avatar_url(&ctx, ctx.author()).await?,
-            default_public: false,
-        };
-        let user = send_with_auth(
-            ctx,
-            HTTP_CLIENT
-                .post(format!(
-                    "{}/users/auth/{}",
-                    MENSA_PLAN_API, new_user.auth_id
-                ))
-                .json(&json!({"user": new_user})),
-        )
-        .await?
-        .json::<MPUser>()
-        .await?;
-        API_USER_CACHE.insert(ctx.author().id, user.clone());
-        user
+    let user_id = match API_USER_CACHE.get(&ctx.author().id) {
+        Some(id) => id,
+        None => {
+            let auth = auth_id(ctx.author().id);
+            let body = json!({"user": {
+                "id": 0,
+                "auth_id": auth,
+                "name": ctx.author().name,
+                "avatar": get_avatar_url(&ctx, ctx.author()).await?,
+                "default_public": false,
+            }});
+            let id = api_post(ctx, &format!("/users/auth/{auth}"), &body)
+                .await?
+                .json::<ApiId>()
+                .await?
+                .id;
+            API_USER_CACHE.insert(ctx.author().id, id);
+            id
+        }
     };
 
     if let Some(guild_id) = ctx.guild_id() {
-        // get or create the group for this server
-        let group = if let Some(group) = API_GROUP_CACHE.get(&guild_id) {
-            group
-        } else {
-            let new_group = MPGroup {
-                id: 0,
-                name: guild_id.name(ctx).unwrap_or(format!("Server {guild_id}")),
-                avatar: guild_id
-                    .to_partial_guild(ctx)
+        let group_id = match API_GROUP_CACHE.get(&guild_id) {
+            Some(id) => id,
+            None => {
+                let body = json!({"group": {
+                    "id": 0,
+                    "name": guild_id.name(ctx).unwrap_or_else(|| format!("Server {guild_id}")),
+                    "avatar": guild_id
+                        .to_partial_guild(ctx)
+                        .await?
+                        .icon_url()
+                        .unwrap_or_default(),
+                    "server_id": guild_id.get(),
+                }});
+                let id = api_post(ctx, "/groups", &body)
                     .await?
-                    .icon_url()
-                    .unwrap_or_default(),
-                server_id: guild_id.get(),
-            };
-            let group = send_with_auth(
-                ctx,
-                HTTP_CLIENT
-                    .post(format!("{}/groups", MENSA_PLAN_API))
-                    .json(&json!({"group": new_group})),
-            )
-            .await?
-            .json::<MPGroup>()
-            .await?;
-            API_GROUP_CACHE.insert(guild_id, group.clone());
-            group
+                    .json::<ApiId>()
+                    .await?
+                    .id;
+                API_GROUP_CACHE.insert(guild_id, id);
+                id
+            }
         };
-        // add user to group
-        send_with_auth(
+        api_post(
             ctx,
-            HTTP_CLIENT
-                .post(format!("{}/groups/join", MENSA_PLAN_API))
-                .json(&json!({
-                    "group_id": group.id,
-                    "user_id": user.id,
-                })),
+            "/groups/join",
+            &json!({ "group_id": group_id, "user_id": user_id }),
         )
         .await?;
     }
 
-    // set user position
     let (x, y) = grid_to_percent(x, y);
-    send_with_auth(
+    api_post(
         ctx,
-        HTTP_CLIENT
-            .post(format!("{}/positions", MENSA_PLAN_API))
-            .json(&json!({"position": {
-                "x": x,
-                "y": y,
-                "owner_id": user.id,
-                "public": public,
-                "expires_in": duration.as_secs() / 60
-            }})),
+        "/positions",
+        &json!({"position": {
+            "x": x,
+            "y": y,
+            "owner_id": user_id,
+            "canteen": canteen.api_id(),
+            "public": public,
+            "expires_in": (duration.as_secs() / 60).max(1),
+        }}),
     )
     .await?;
 
@@ -219,13 +275,10 @@ pub(crate) async fn delete(ctx: Context<'_>) -> anyhow::Result<()> {
     LOCAL_POSITIONS.write().unwrap().remove(&ctx.author().id);
 
     if has_api_token(ctx)
-        && let Err(e) = send_with_auth(
+        && let Err(e) = api_send(
             ctx,
-            HTTP_CLIENT.delete(format!(
-                "{}/positions/user/oauth2|discord|{}",
-                MENSA_PLAN_API,
-                ctx.author().id
-            )),
+            Method::DELETE,
+            &format!("/positions/user/{}", auth_id(ctx.author().id)),
         )
         .await
     {
@@ -238,91 +291,92 @@ pub(crate) async fn delete(ctx: Context<'_>) -> anyhow::Result<()> {
 
 /// see the plan
 #[poise::command(slash_command, prefix_command)]
-pub(crate) async fn show(ctx: Context<'_>) -> anyhow::Result<()> {
+pub(crate) async fn show(
+    ctx: Context<'_>,
+    #[description = "Canteen / floor to show; defaults to active floors (or OG if empty)"]
+    canteen: Option<Canteen>,
+) -> anyhow::Result<()> {
     ctx.defer().await?;
-    show_plan(ctx).await
+    show_plan(ctx, canteen).await
 }
 
-fn stitch_images(imgs: &[DynamicImage], width: u32, height: u32) -> DynamicImage {
-    if imgs.is_empty() {
-        return DynamicImage::new_rgba8(width, height);
-    }
-    if imgs.len() == 1 {
-        return imgs[0].resize_exact(width, height, image::imageops::FilterType::Triangle);
-    }
+fn stitch_images(imgs: &[DynamicImage], size: u32) -> DynamicImage {
+    match imgs {
+        [] => DynamicImage::new_rgba8(size, size),
+        [img] => img.resize_exact(size, size, FilterType::Triangle),
+        _ => {
+            let n = imgs.len() as u32;
+            let cols = (n - 1).isqrt() + 1;
+            let rows = n.div_ceil(cols);
+            let (cell_w, cell_h) = (size / cols, size / rows);
 
-    let n = imgs.len();
-    let cols = (n as f64).sqrt().ceil() as u32;
-    let rows = (n as u32).div_ceil(cols);
-    let cell_w = width / cols;
-    let cell_h = height / rows;
-
-    let mut canvas = DynamicImage::new_rgba8(width, height);
-    for (i, img) in imgs.iter().enumerate() {
-        let col = (i as u32) % cols;
-        let row = (i as u32) / cols;
-        let resized = img.resize_exact(cell_w, cell_h, image::imageops::FilterType::Triangle);
-        image::imageops::overlay(
-            &mut canvas,
-            &resized,
-            (col * cell_w) as i64,
-            (row * cell_h) as i64,
-        );
+            let mut canvas = DynamicImage::new_rgba8(size, size);
+            for (i, img) in imgs.iter().enumerate() {
+                let (col, row) = (i as u32 % cols, i as u32 / cols);
+                let resized = img.resize_exact(cell_w, cell_h, FilterType::Triangle);
+                image::imageops::overlay(
+                    &mut canvas,
+                    &resized,
+                    (col * cell_w) as i64,
+                    (row * cell_h) as i64,
+                );
+            }
+            canvas
+        }
     }
-    canvas
 }
 
 async fn api_get_grouped_avatars(
     ctx: Context<'_>,
     guild_id: GuildId,
-) -> anyhow::Result<HashMap<(u8, u8), Vec<DynamicImage>>> {
-    let positions = send_with_auth(
+    canteen_filter: Option<Canteen>,
+) -> anyhow::Result<GroupedAvatars> {
+    let positions = api_send(
         ctx,
-        HTTP_CLIENT.get(format!(
-            "{}/positions/server/{}",
-            MENSA_PLAN_API,
-            guild_id.get()
-        )),
+        Method::GET,
+        &format!("/positions/server/{}", guild_id.get()),
     )
     .await?
     .json::<Vec<MPPosition>>()
     .await?;
 
-    let mut avatars = try_join_all(
-        positions
-            .iter()
-            .map(|pos| load_avatar(pos.avatar.to_string())),
-    )
-    .await?
-    .into_iter()
-    .enumerate()
-    .map(|(i, img)| (positions[i].id, img))
-    .collect::<HashMap<u32, DynamicImage>>();
-
-    // group the positions from 0..100 range into x * y tiles
-    let grouped_avatars = positions
+    let filtered: Vec<_> = positions
         .into_iter()
-        .map(|pos| {
-            (
-                percent_to_grid(pos.x, pos.y),
-                avatars.remove(&pos.id).unwrap(),
-            )
+        .filter_map(|pos| match pos.canteen() {
+            Some(c) if canteen_filter.is_none_or(|f| f == c) => {
+                Some(((c, percent_to_grid(pos.x, pos.y)), pos.avatar))
+            }
+            Some(_) => None,
+            None => {
+                warn!(
+                    "Ignoring position {} with unknown canteen {:?}",
+                    pos.id, pos.canteen
+                );
+                None
+            }
         })
-        .into_group_map();
+        .collect();
 
-    Ok(grouped_avatars)
+    let avatars = try_join_all(filtered.iter().map(|(_, url)| load_avatar(url.clone()))).await?;
+    Ok(filtered
+        .into_iter()
+        .map(|(key, _)| key)
+        .zip(avatars)
+        .into_group_map())
 }
 
 async fn local_get_grouped_avatars(
     ctx: Context<'_>,
-) -> anyhow::Result<HashMap<(u8, u8), Vec<DynamicImage>>> {
+    canteen_filter: Option<Canteen>,
+) -> anyhow::Result<GroupedAvatars> {
     let now = Instant::now();
-    let entries: Vec<(UserId, (u8, u8))> = {
+    let entries: Vec<_> = {
         let mut positions = LOCAL_POSITIONS.write().unwrap();
-        positions.retain(|_, (_, _, expires)| now < *expires);
+        positions.retain(|_, pos| now < pos.expires);
         positions
             .iter()
-            .map(|(&id, &(x, y, _))| (id, (x, y)))
+            .filter(|(_, pos)| canteen_filter.is_none_or(|f| f == pos.canteen))
+            .map(|(&id, pos)| (id, (pos.canteen, (pos.x, pos.y))))
             .collect()
     };
 
@@ -332,71 +386,100 @@ async fn local_get_grouped_avatars(
     }))
     .await?;
 
-    let grouped_avatars = entries
+    Ok(entries
         .into_iter()
+        .map(|(_, key)| key)
         .zip(avatars)
-        .map(|((_, tile), img)| (tile, img))
-        .into_group_map();
-
-    Ok(grouped_avatars)
+        .into_group_map())
 }
 
-async fn show_plan(ctx: Context<'_>) -> anyhow::Result<()> {
-    MENSA_PLAN_IMAGE.get_or_init(|| {
-        info!("Loading mensa plan image");
-        image::open(MENSA_PLAN_PATH).expect("Failed to load mensa plan image")
-    });
-    let mut image = MENSA_PLAN_IMAGE.get().unwrap().clone();
+fn select_canteens_to_show(requested: Option<Canteen>, grouped: &GroupedAvatars) -> Vec<Canteen> {
+    if let Some(c) = requested {
+        return vec![c];
+    }
+    let active: Vec<_> = Canteen::ALL
+        .into_iter()
+        .filter(|&c| grouped.keys().any(|&(gc, _)| gc == c))
+        .collect();
+    if active.is_empty() {
+        vec![Canteen::default()]
+    } else {
+        active
+    }
+}
 
-    let grouped_avatars = if has_api_token(ctx)
+fn render_plan(canteen: Canteen, grouped: &GroupedAvatars) -> anyhow::Result<Vec<u8>> {
+    let mut image = canteen.base_image().clone();
+
+    for (&(c, (tx, ty)), imgs) in grouped {
+        if c == canteen {
+            let stitch = stitch_images(imgs, SCALING);
+            image.copy_from(
+                &stitch,
+                X_OFFSET + tx as u32 * SCALING,
+                Y_OFFSET + ty as u32 * SCALING,
+            )?;
+        }
+    }
+
+    let mut output_bytes = Vec::new();
+    image.write_with_encoder(PngEncoder::new(&mut output_bytes))?;
+    Ok(output_bytes)
+}
+
+async fn show_plan(ctx: Context<'_>, canteen: Option<Canteen>) -> anyhow::Result<()> {
+    let api_avatars = if has_api_token(ctx)
         && let Some(guild_id) = ctx.guild_id()
     {
-        match api_get_grouped_avatars(ctx, guild_id).await {
-            Ok(avatars) => avatars,
-            Err(e) => {
-                warn!(
-                    "Failed to fetch positions from mensaplan API, falling back to local state: {e:?}"
-                );
-                local_get_grouped_avatars(ctx).await?
-            }
-        }
+        api_get_grouped_avatars(ctx, guild_id, canteen)
+            .await
+            .inspect_err(|e| {
+                warn!("Failed to fetch positions from mensaplan API, falling back to local state: {e:?}");
+            })
+            .ok()
     } else {
-        local_get_grouped_avatars(ctx).await?
+        None
     };
 
-    for (tile, imgs) in grouped_avatars {
-        let stitch = stitch_images(&imgs, SCALING, SCALING);
-        let x = X_OFFSET + tile.0 as u32 * SCALING;
-        let y = Y_OFFSET + tile.1 as u32 * SCALING;
-        image.copy_from(&stitch, x, y)?;
+    let grouped_avatars = match api_avatars {
+        Some(avatars) => avatars,
+        None => local_get_grouped_avatars(ctx, canteen).await?,
+    };
+
+    let canteens_to_show = select_canteens_to_show(canteen, &grouped_avatars);
+
+    let mut reply = CreateReply::default().content(
+        canteens_to_show
+            .iter()
+            .map(ChoiceParameter::name)
+            .join(" / "),
+    );
+    for c in canteens_to_show {
+        let bytes = render_plan(c, &grouped_avatars)?;
+        reply = reply.attachment(CreateAttachment::bytes(bytes, c.filename()));
     }
 
     debug!("Sending updated mensa plan");
-    send_image(ctx, image, "mensa_plan.png".to_string()).await
+    ctx.send(reply).await?;
+    Ok(())
 }
 
-fn parse_cruisine_letters(position: &str) -> anyhow::Result<(char, u8)> {
-    if position.len() < 2 || position.len() > 3 {
-        return Err(UserError::err(
-            "Invalid position format. Expected 2-3 characters like \"A1\" or \"B12\"",
-        ));
-    }
-
-    let position = position.to_ascii_uppercase();
-    let mut chars: Vec<char> = position.chars().collect();
-
-    let letter = if chars[0].is_ascii_alphabetic() {
-        chars.remove(0)
-    } else if chars.last().unwrap().is_ascii_alphabetic() {
-        chars.pop().unwrap()
-    } else {
-        return Err(UserError::err(
-            "Position must contain a letter (e.g., \"A1\", \"B12\")",
-        ));
+fn parse_position(input: &str) -> anyhow::Result<(char, u8)> {
+    let (letter, digits) = match input.trim().as_bytes() {
+        [first, rest @ ..] if first.is_ascii_alphabetic() => (*first, rest),
+        [rest @ .., last] if last.is_ascii_alphabetic() => (*last, rest),
+        _ => {
+            return Err(UserError::err(
+                "Invalid position format (e.g., \"A1\", \"B10\")",
+            ));
+        }
     };
 
-    let number = str::parse::<u8>(&chars.into_iter().collect::<String>())
-        .map_err(|e| UserError::err(format!("Invalid number in position: {}", e)))?;
+    let letter = letter.to_ascii_uppercase() as char;
+    let number: u8 = std::str::from_utf8(digits)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| UserError::err("Invalid number in position"))?;
 
     if (MIN_X..=MAX_X).contains(&letter) && (MIN_Y..=MAX_Y).contains(&number) {
         Ok((letter, number))
@@ -408,20 +491,110 @@ fn parse_cruisine_letters(position: &str) -> anyhow::Result<(char, u8)> {
 }
 
 fn grid_to_percent(xg: u8, yg: u8) -> (f32, f32) {
-    let x = (xg as f32 + 0.5) * 100. / X_SCALE;
-    let y = (yg as f32 + 0.5) * 100. / Y_SCALE;
-    (x, y)
+    (
+        (xg as f32 + 0.5) * 100. / X_SCALE,
+        (yg as f32 + 0.5) * 100. / Y_SCALE,
+    )
 }
 
 fn percent_to_grid(xp: f32, yp: f32) -> (u8, u8) {
-    let x = (xp * X_SCALE / 100.).floor().clamp(0., X_SCALE - 1.) as u8;
-    let y = (yp * Y_SCALE / 100.).floor().clamp(0., Y_SCALE - 1.) as u8;
-    (x, y)
+    (
+        (xp * X_SCALE / 100.).floor().clamp(0., X_SCALE - 1.) as u8,
+        (yp * Y_SCALE / 100.).floor().clamp(0., Y_SCALE - 1.) as u8,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{grid_to_percent, parse_cruisine_letters, percent_to_grid};
+    use std::collections::HashMap;
+
+    use image::DynamicImage;
+    use poise::serenity_prelude::json;
+
+    use super::{
+        Canteen, GroupedAvatars, MPPosition, grid_to_percent, parse_position, percent_to_grid,
+        render_plan, select_canteens_to_show,
+    };
+
+    #[test]
+    fn test_canteen_api_id_roundtrip() {
+        for canteen in Canteen::ALL {
+            assert_eq!(Canteen::from_api_id(canteen.api_id()), Some(canteen));
+        }
+        assert_eq!(Canteen::from_api_id("unknown-canteen"), None);
+    }
+
+    #[test]
+    fn test_position_deserialization() {
+        let with_canteen: MPPosition = json::from_value(json::json!({
+            "id": 1,
+            "name": "alice",
+            "avatar": "https://example.com/a.png",
+            "x": 25.0,
+            "y": 50.0,
+            "canteen": "stucafe-garching"
+        }))
+        .unwrap();
+        assert_eq!(with_canteen.canteen(), Some(Canteen::StuBistroGarching));
+
+        let without_canteen: MPPosition = json::from_value(json::json!({
+            "id": 2,
+            "name": "bob",
+            "avatar": "https://example.com/b.png",
+            "x": 10.0,
+            "y": 20.0
+        }))
+        .unwrap();
+        assert_eq!(without_canteen.canteen(), Some(Canteen::MensaGarching));
+    }
+
+    #[test]
+    fn test_select_canteens_to_show() {
+        let empty: GroupedAvatars = HashMap::new();
+        assert_eq!(
+            select_canteens_to_show(None, &empty),
+            vec![Canteen::MensaGarching]
+        );
+        assert_eq!(
+            select_canteens_to_show(Some(Canteen::StuBistroGarching), &empty),
+            vec![Canteen::StuBistroGarching]
+        );
+
+        let mut eg_only: GroupedAvatars = HashMap::new();
+        eg_only.insert(
+            (Canteen::StuBistroGarching, (0, 0)),
+            vec![DynamicImage::new_rgba8(10, 10)],
+        );
+        assert_eq!(
+            select_canteens_to_show(None, &eg_only),
+            vec![Canteen::StuBistroGarching]
+        );
+        assert_eq!(
+            select_canteens_to_show(Some(Canteen::MensaGarching), &eg_only),
+            vec![Canteen::MensaGarching]
+        );
+
+        let mut both = eg_only;
+        both.insert(
+            (Canteen::MensaGarching, (1, 1)),
+            vec![DynamicImage::new_rgba8(10, 10)],
+        );
+        assert_eq!(
+            select_canteens_to_show(None, &both),
+            vec![Canteen::MensaGarching, Canteen::StuBistroGarching]
+        );
+    }
+
+    #[test]
+    fn test_render_plans() {
+        let mut grouped = GroupedAvatars::new();
+        for canteen in Canteen::ALL {
+            grouped.insert((canteen, (0, 0)), vec![DynamicImage::new_rgba8(16, 16)]);
+            grouped.insert((canteen, (9, 9)), vec![DynamicImage::new_rgba8(16, 16)]);
+            let png = render_plan(canteen, &grouped).unwrap();
+            assert!(!png.is_empty());
+        }
+    }
 
     #[test]
     fn test_grid_percent_conversion() {
@@ -460,23 +633,22 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_cruisine_letters() {
+    fn test_parse_position() {
         for x in 'A'..='J' {
             for y in 1..=10 {
-                let pos = format!("{}{}", x, y);
-                assert_eq!(parse_cruisine_letters(&pos).unwrap(), (x, y));
-
-                let pos_reverse = format!("{}{}", y, x);
-                assert_eq!(parse_cruisine_letters(&pos_reverse).unwrap(), (x, y));
+                assert_eq!(parse_position(&format!("{x}{y}")).unwrap(), (x, y));
+                assert_eq!(parse_position(&format!("{y}{x}")).unwrap(), (x, y));
             }
         }
     }
 
     #[test]
-    fn test_reject_invalid_cruisine_letters() {
-        assert!(parse_cruisine_letters("A11").is_err());
-        assert!(parse_cruisine_letters("K5").is_err());
-        assert!(parse_cruisine_letters("A").is_err());
-        assert!(parse_cruisine_letters("10").is_err());
+    fn test_reject_invalid_position() {
+        for invalid in ["A11", "K5", "A", "10", "", "ä1", "A1A"] {
+            assert!(
+                parse_position(invalid).is_err(),
+                "expected err for {invalid:?}"
+            );
+        }
     }
 }
