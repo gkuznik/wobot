@@ -112,7 +112,7 @@ mod tests {
             API_CHOICE.store(i, SeqCst);
             get_random_image("", "")
                 .await
-                .unwrap_or_else(|_| panic!("Failed to get random image from API {}", i));
+                .unwrap_or_else(|e| panic!("Failed to get random image from API {i}: {e:?}"));
         }
     }
 }

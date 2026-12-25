@@ -223,14 +223,20 @@ async fn auto_react(
 async fn celery_fact(ctx: &Context, data: &Data, channel: ChannelId) -> anyhow::Result<()> {
     if let Some(config) = data.celery.get(&channel) {
         // saturating subtraction
-        let previous_value =
-            config
-                .counter
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |val| {
-                    if val == 0 { Some(0) } else { Some(val - 1) }
-                });
+        let mut previous_value = config.counter.load(Ordering::SeqCst);
+        while previous_value > 0 {
+            match config.counter.compare_exchange_weak(
+                previous_value,
+                previous_value - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(current) => previous_value = current,
+            }
+        }
         // not 0 now, still in cooldown
-        if previous_value.unwrap() > 1 {
+        if previous_value > 1 {
             return Ok(());
         }
         // unlucky

@@ -62,7 +62,7 @@ impl Canteen {
     }
 
     fn filename(self) -> String {
-        format!("/{}.png", self.api_id())
+        format!("{}.png", self.api_id())
     }
 
     fn base_image(self) -> &'static DynamicImage {
@@ -408,8 +408,12 @@ fn select_canteens_to_show(requested: Option<Canteen>, grouped: &GroupedAvatars)
     }
 }
 
-fn render_plan(canteen: Canteen, grouped: &GroupedAvatars) -> anyhow::Result<Vec<u8>> {
-    let mut image = canteen.base_image().clone();
+fn render_plan(
+    base: &DynamicImage,
+    canteen: Canteen,
+    grouped: &GroupedAvatars,
+) -> anyhow::Result<Vec<u8>> {
+    let mut image = base.clone();
 
     for (&(c, (tx, ty)), imgs) in grouped {
         if c == canteen {
@@ -455,7 +459,7 @@ async fn show_plan(ctx: Context<'_>, canteen: Option<Canteen>) -> anyhow::Result
             .join(" / "),
     );
     for c in canteens_to_show {
-        let bytes = render_plan(c, &grouped_avatars)?;
+        let bytes = render_plan(c.base_image(), c, &grouped_avatars)?;
         reply = reply.attachment(CreateAttachment::bytes(bytes, c.filename()));
     }
 
@@ -512,14 +516,15 @@ mod tests {
     use poise::serenity_prelude::json;
 
     use super::{
-        Canteen, GroupedAvatars, MPPosition, grid_to_percent, parse_position, percent_to_grid,
-        render_plan, select_canteens_to_show,
+        Canteen, GroupedAvatars, MPPosition, SCALING, X_OFFSET, X_SCALE, Y_OFFSET, Y_SCALE,
+        grid_to_percent, parse_position, percent_to_grid, render_plan, select_canteens_to_show,
     };
 
     #[test]
     fn test_canteen_api_id_roundtrip() {
         for canteen in Canteen::ALL {
             assert_eq!(Canteen::from_api_id(canteen.api_id()), Some(canteen));
+            assert_eq!(canteen.filename(), format!("{}.png", canteen.api_id()));
         }
         assert_eq!(Canteen::from_api_id("unknown-canteen"), None);
     }
@@ -587,11 +592,15 @@ mod tests {
 
     #[test]
     fn test_render_plans() {
+        let base = DynamicImage::new_rgba8(
+            X_OFFSET + X_SCALE as u32 * SCALING,
+            Y_OFFSET + Y_SCALE as u32 * SCALING,
+        );
         let mut grouped = GroupedAvatars::new();
         for canteen in Canteen::ALL {
             grouped.insert((canteen, (0, 0)), vec![DynamicImage::new_rgba8(16, 16)]);
             grouped.insert((canteen, (9, 9)), vec![DynamicImage::new_rgba8(16, 16)]);
-            let png = render_plan(canteen, &grouped).unwrap();
+            let png = render_plan(&base, canteen, &grouped).unwrap();
             assert!(!png.is_empty());
         }
     }
